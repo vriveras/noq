@@ -4494,10 +4494,14 @@ impl Connection {
             // - discard packets coming from an un-validated remote OR
             // - ensure we do not send more than 3 times the received data
             //
-            // Doing the 2nd would mean we would be able to send CONNECTION_CLOSE to a peer
-            // who was (involuntary) migrated just at the time we initiated immediate
-            // close. It is a lot more work though. So while we would like to do this for
-            // now we only do 1.
+            // A validated path gets the CONNECTION_CLOSE. A server also sends it on an
+            // un-validated path from the same remote (the 2nd option): its sends there are
+            // limited to 3 times the bytes received by the anti-amplification check in
+            // `path_congestion_check`. Without it, a handshake that fails on a later Initial
+            // packet (a ClientHello of several packets, such as a hybrid post-quantum key
+            // share, refused for its ALPN) never tells the client, which then waits for its
+            // idle timeout (mesh-fabric fork patch for mesh-fabric#275). A client's path to
+            // the server starts validated, so this changes only the server side.
             //
             // Another shortcoming of the current implementation is that when we have a
             // previous PathData which is validated and the remote matches that path, we
@@ -4505,11 +4509,14 @@ impl Connection {
             // schedule such a packet. We should also fix this some day. This makes us
             // vulnerable to an attacker faking a migration at the right time and then we'd
             // be unable to send the CONNECTION_CLOSE to the real remote.
+            let is_server = self.side.is_server();
             if self
                 .paths
                 .get(&path_id)
                 .map(|p| {
-                    p.data.validated && p.data.network_path.is_probably_same_path(&network_path)
+                    p.data.network_path.is_probably_same_path(&network_path)
+                        && (p.data.validated
+                            || (is_server && !p.data.anti_amplification_blocked(1)))
                 })
                 .unwrap_or(false)
             {

@@ -2,6 +2,9 @@
 //!
 //! - F3: the interval between two tail-loss probes is capped, so a stream with data in
 //!   flight is probed again soon after a long blackout ends.
+//! - mesh-fabric#275: a server whose TLS handshake fails on a later Initial packet of a
+//!   multi-packet ClientHello sends CONNECTION_CLOSE on the unvalidated path, within the
+//!   anti-amplification limit.
 
 use super::*;
 
@@ -177,5 +180,88 @@ fn a_configured_pto_interval_cap_is_honoured() {
     assert!(
         widest > Duration::from_secs(2) && widest <= Duration::from_secs(4),
         "probes {widest:?} apart in the blackout"
+    );
+}
+
+/// The client of mesh-fabric#275: a ClientHello of several Initial packets (here through
+/// many ALPN protocols, like the hybrid post-quantum key share does) that the server
+/// refuses (no common ALPN) only once it has the whole ClientHello.
+fn refused_multi_packet_client_hello() -> (Pair, ConnectionHandle) {
+    let server_config =
+        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![b"served".to_vec()])));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    let alpns = (0..400u32).map(|x| x.to_be_bytes().to_vec()).collect();
+    let client_ch = pair.begin_connect(ClientConfig::new(Arc::new(client_crypto_with_alpn(alpns))));
+    (pair, client_ch)
+}
+
+/// mesh-fabric#275: the client learns of the refusal (TLS alert 120) at once, not at its
+/// idle timeout.
+#[test]
+fn a_refused_multi_packet_client_hello_is_closed_promptly() {
+    let _guard = subscribe();
+    let (mut pair, client_ch) = refused_multi_packet_client_hello();
+    let start = pair.time;
+    let mut initials = 0;
+    let lost = loop {
+        let sent = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
+        pair.drive_client();
+        if pair.time == start {
+            initials += pair.client_conn_mut(client_ch).stats().udp_tx.datagrams - sent;
+        }
+        pair.drive_server();
+        let mut event = None;
+        while let Some(next) = pair.client_conn_mut(client_ch).poll() {
+            if let Event::ConnectionLost { reason } = next {
+                event = Some(reason);
+            }
+        }
+        if let Some(reason) = event {
+            break reason;
+        }
+        assert!(pair.advance_time(), "client idle without a connection loss");
+    };
+    assert!(initials >= 2, "the ClientHello took {initials} datagram(s)");
+    let took = pair.time - start;
+    assert_matches!(
+        lost,
+        ConnectionError::ConnectionClosed(close)
+            if close.error_code == TransportErrorCode::crypto(0x78)
+    );
+    assert!(took < Duration::from_secs(1), "closed after {took:?}");
+}
+
+/// mesh-fabric#275: the close on the unvalidated path stays within the anti-amplification
+/// limit (RFC 9000 §8.1, §10.2.1): the server sends at most 3 times the bytes it received,
+/// also while the client keeps retransmitting.
+#[test]
+fn the_close_on_an_unvalidated_path_respects_anti_amplification() {
+    let _guard = subscribe();
+    let (mut pair, client_ch) = refused_multi_packet_client_hello();
+    let end = pair.time + Duration::from_secs(3);
+    while pair.time < end {
+        pair.drive_client();
+        pair.drive_server();
+        if !pair.advance_time() {
+            break;
+        }
+    }
+    let _ = pair.client_conn_mut(client_ch).poll();
+    let server = pair
+        .server
+        .connections
+        .values_mut()
+        .next()
+        .expect("the server accepted the connection");
+    let stats = server.stats();
+    assert!(
+        stats.frame_tx.connection_close >= 1,
+        "no CONNECTION_CLOSE sent"
+    );
+    assert!(
+        stats.udp_tx.bytes <= 3 * stats.udp_rx.bytes,
+        "server sent {} bytes for {} received",
+        stats.udp_tx.bytes,
+        stats.udp_rx.bytes
     );
 }
