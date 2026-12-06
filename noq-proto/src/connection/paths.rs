@@ -256,6 +256,13 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
+    /// When the [`LossDetection`] timer last fired as a PTO on this path.
+    ///
+    /// A capped PTO interval is counted from this too, so a PTO whose probe could not be
+    /// sent yet does not fire again at once (mesh-fabric fork patch F3).
+    ///
+    /// [`LossDetection`]: super::timer::PathTimer::LossDetection
+    pub(super) last_pto_fired: Option<Instant>,
 
     //
     // Per-path idle & keep alive
@@ -355,6 +362,7 @@ impl PathData {
             status: Default::default(),
             first_packet: None,
             pto_count: 0,
+            last_pto_fired: None,
             idle_timeout: config.default_path_max_idle_timeout,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
@@ -403,6 +411,7 @@ impl PathData {
             status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
+            last_pto_fired: None,
             idle_timeout: prev.idle_timeout,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,

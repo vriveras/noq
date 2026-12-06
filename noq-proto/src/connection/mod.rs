@@ -3284,6 +3284,7 @@ impl Connection {
         pns.loss_probes = pns.loss_probes.saturating_add(count);
         let path_data = self.path_data_mut(path_id);
         path_data.pto_count = path_data.pto_count.saturating_add(1);
+        path_data.last_pto_fired = Some(now);
         self.set_loss_detection_timer(now, path_id);
     }
 
@@ -3601,7 +3602,9 @@ impl Connection {
         let pto_count = path.pto_count;
 
         // Cap the maximum interval between two tail-loss probes.
-        let max_interval = if path.rtt.get() > SLOW_RTT_THRESHOLD {
+        let max_interval = if let Some(cap) = self.config.max_pto_interval {
+            cap
+        } else if path.rtt.get() > SLOW_RTT_THRESHOLD {
             // For slow links we want to increase the interval beyond 2s.
             (path.rtt.get() * 3) / 2
         } else if let Some(idle) = path.idle_timeout.or(self.idle_timeout)
@@ -3652,10 +3655,11 @@ impl Connection {
                 continue;
             }
 
-            // Compute the PTO duration for this space, we want to cap the maximum interval
-            // between two tail-loss probes so to not do a simple exponential backoff but
-            // rather iterate through the probes to compute the capped increment for an
-            // exponential backoff at each step.
+            // Compute the PTO duration for this space: an exponential backoff, but the
+            // interval between two tail-loss probes is capped at `max_interval` (or the base
+            // PTO, if longer). Capping only each step's increment, as upstream noq 1.5.0
+            // did, lets the interval grow by `max_interval` per probe: 7-11 s apart after a
+            // 30 s blackout (mesh-fabric fork patch F3, PRF-010 R2).
             let duration = {
                 let max_ack_delay = if space == SpaceId::Data {
                     self.ack_frequency.max_ack_delay_for_pto()
@@ -3663,21 +3667,20 @@ impl Connection {
                     Duration::ZERO
                 };
                 let pto_base = path.rtt.pto_base() + max_ack_delay;
-                let mut duration = pto_base;
-                for i in 1..=pto_count {
-                    let exponential_duration = pto_base * 2u32.pow(i.min(MAX_BACKOFF_EXPONENT));
-                    let max_duration = duration + max_interval;
-                    duration = exponential_duration.min(max_duration);
-                }
-                duration
+                let exponential_duration =
+                    pto_base.saturating_mul(2u32.pow(pto_count.min(MAX_BACKOFF_EXPONENT)));
+                exponential_duration.min(max_interval.max(pto_base))
             };
 
             let Some(last_ack_eliciting) = pns.time_of_last_ack_eliciting_packet else {
                 continue;
             };
             // Base the deadline on when the last probe was sent, so the PTO
-            // doesn't fire before the response has had time to arrive.
-            let pto = last_ack_eliciting + duration;
+            // doesn't fire before the response has had time to arrive. With a capped
+            // interval, also on when the PTO last fired: its probe may not have left yet,
+            // and the deadline must still move forward (mesh-fabric fork patch F3).
+            let pto = last_ack_eliciting.max(path.last_pto_fired.unwrap_or(last_ack_eliciting))
+                + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 if path.anti_amplification_blocked(1) {
                     // Nothing would be able to be sent.

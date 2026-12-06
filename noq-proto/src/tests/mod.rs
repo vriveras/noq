@@ -54,6 +54,7 @@ use util::{
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod encode_decode;
+mod mesh_patches;
 mod multipath;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod proptests;

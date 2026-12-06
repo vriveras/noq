@@ -1,13 +1,13 @@
 #[cfg(feature = "qlog")]
 use alloc::borrow::ToOwned;
-#[cfg(feature = "qlog")]
-use std::path::Path;
 use alloc::sync::Arc;
 use core::{
     fmt,
     net::SocketAddr,
     num::{NonZeroU8, NonZeroU32},
 };
+#[cfg(feature = "qlog")]
+use std::path::Path;
 
 use crate::{
     ConnectionId, Duration, INITIAL_MTU, Instant, MAX_UDP_PAYLOAD, Side, VarInt,
@@ -48,6 +48,7 @@ pub struct TransportConfig {
     pub(crate) max_outgoing_bytes_per_second: Option<u64>,
 
     pub(crate) persistent_congestion_threshold: u32,
+    pub(crate) max_pto_interval: Option<Duration>,
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
@@ -266,6 +267,23 @@ impl TransportConfig {
     /// congestion.
     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
         self.persistent_congestion_threshold = value;
+        self
+    }
+
+    /// Maximum interval between two consecutive tail-loss probes (PTOs) on a path
+    ///
+    /// The PTO backs off exponentially from the path's base PTO, but the time between two
+    /// probes never exceeds this cap, or the base PTO if that is longer. A path whose data
+    /// is in flight through a long outage is so probed again soon after the outage ends.
+    ///
+    /// `None`, the default, derives the cap per path: 2 s, 1 s when the path's (or else the
+    /// connection's) idle timeout is 25 s or less, and 1.5 times the RTT on slow links.
+    /// [`Duration::MAX`] removes the cap (plain exponential backoff, RFC 9002 §6.2.1).
+    ///
+    /// mesh-fabric fork patch F3: upstream noq 1.5.0 capped the increment of each backoff
+    /// step instead, so the probe interval kept growing by the cap per probe.
+    pub fn max_pto_interval(&mut self, value: Option<Duration>) -> &mut Self {
+        self.max_pto_interval = value;
         self
     }
 
@@ -591,6 +609,7 @@ impl Default for TransportConfig {
             max_outgoing_bytes_per_second: None,
 
             persistent_congestion_threshold: 3,
+            max_pto_interval: None,
             keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
@@ -641,6 +660,7 @@ impl fmt::Debug for TransportConfig {
             ack_frequency_config,
             max_outgoing_bytes_per_second,
             persistent_congestion_threshold,
+            max_pto_interval,
             keep_alive_interval,
             crypto_buffer_size,
             allow_spin,
@@ -685,6 +705,7 @@ impl fmt::Debug for TransportConfig {
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,
             )
+            .field("max_pto_interval", max_pto_interval)
             .field("keep_alive_interval", keep_alive_interval)
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
